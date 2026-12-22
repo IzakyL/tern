@@ -1077,6 +1077,71 @@ fn own_tools_turn_off_fs_and_terminals() {
 	assert_eq!(own["plan"], json!({}));
 }
 
+fn served_windows() -> Value {
+	json!({"cachedGrowthBookFeatures": {"tengu_glimmering_blanket": {
+		"windows": {"claude-opus-5-6": 400000}
+	}}})
+}
+
+#[test]
+fn only_builtin_claude_caps_usage_and_remembers_the_last_model() {
+	let mut chat = Chat::agy();
+	let window = compact::Window::new(|_| None, Default::default(), served_windows());
+	chat.app.session.compact = Some((acp::SessionId::new("s1"), window));
+	let usage = |chat: &mut Chat, meta: Value, size: u64| {
+		let update = serde_json::from_value(json!({
+			"sessionUpdate": "usage_update", "used": 100, "size": size, "_meta": meta,
+		}))
+		.expect("usage update");
+		let note = acp::SessionNotification::new(acp::SessionId::new("s1"), update);
+		chat.app.event(&mut chat.ui, Event::Update(note));
+		chat.app.transcript.session.usage.as_ref().expect("usage").size
+	};
+	let model = json!({"_claude/model": "claude-opus-5-6-20250929[1m]"});
+	assert_eq!(usage(&mut chat, model.clone(), 1_000_000), 1_000_000);
+	chat.app.launch.agent.id = "claude".to_owned();
+	assert_eq!(usage(&mut chat, json!({}), 1_000_000), 1_000_000);
+	assert_eq!(usage(&mut chat, model, 1_000_000), 400_000);
+	assert_eq!(usage(&mut chat, json!({}), 1_000_000), 400_000);
+	assert_eq!(usage(&mut chat, json!({}), 200_000), 200_000);
+	let other = json!({"_claude/model": "other"});
+	assert_eq!(usage(&mut chat, other, 1_000_000), 1_000_000);
+}
+
+#[test]
+fn claude_window_respects_settings_and_environment_precedence() {
+	let size = |env: Value, project: Value, local: Value| {
+		let user = json!({"autoCompactWindow": 500000});
+		let mut window = compact::Window::new(
+			|key| env[key].as_str().map(str::to_owned),
+			[user, project, local],
+			served_windows(),
+		);
+		window.size(1_000_000, Some("claude-opus-5-6[1m]"))
+	};
+	let project = json!({"autoCompactWindow": 300000});
+	let local = json!({"modelSettings": {"claude-opus-5-6": {"autoCompactWindow": 250000}}});
+	assert_eq!(size(json!({}), project.clone(), json!({})), 300_000);
+	assert_eq!(size(json!({}), project.clone(), local.clone()), 250_000);
+	let env = json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "150000"});
+	assert_eq!(size(env, project.clone(), local), 150_000);
+	let auto = json!({"modelSettings": {"claude-opus-5-6": {"autoCompactWindow": "auto"}}});
+	assert_eq!(size(json!({}), project, auto), 400_000);
+	assert_eq!(size(json!({}), json!({}), json!({"autoCompactEnabled": false})), 1_000_000);
+	assert_eq!(size(json!({"DISABLE_COMPACT": "yes"}), json!({}), json!({})), 1_000_000);
+}
+
+#[test]
+fn claude_window_tolerates_missing_or_invalid_state_and_older_flags() {
+	for state in [Value::Null, json!({"cachedGrowthBookFeatures": "invalid"})] {
+		let mut window = compact::Window::new(|_| None, Default::default(), state);
+		assert_eq!(window.size(1_000_000, Some("claude-opus-5-6")), 1_000_000);
+	}
+	let flags = json!({"cachedFeatureFlags": served_windows()["cachedGrowthBookFeatures"]});
+	let mut window = compact::Window::new(|_| None, Default::default(), flags);
+	assert_eq!(window.size(1_000_000, Some("claude-opus-5-6")), 400_000);
+}
+
 #[test]
 fn claudes_thinking_follows_max_thinking_tokens() {
 	let adaptive = json!({"type": "adaptive", "display": "summarized"});

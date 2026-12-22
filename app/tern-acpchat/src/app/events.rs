@@ -95,7 +95,7 @@ impl App {
 	/// One event from the agent.
 	pub(super) fn event(&mut self, ui: &mut Ui, event: Event) {
 		match event {
-			Event::Update(note) => {
+			Event::Update(mut note) => {
 				let now = now_ms();
 				let tern = &mut ui.tern;
 				let mut blob = |bytes: Vec<u8>, mime: &str| {
@@ -124,6 +124,28 @@ impl App {
 							return;
 						}
 					},
+				}
+				if let acp::SessionUpdate::UsageUpdate(usage) = &mut note.update
+					&& self.launch.agent.source == Source::BuiltIn
+					&& self.launch.agent.id == "claude"
+				{
+					let cwd = self
+						.session
+						.moving
+						.as_ref()
+						.filter(|(id, _)| *id == note.session_id)
+						.map_or(&self.launch.cwd, |(_, place)| &place.cwd);
+					let cache = &mut self.session.compact;
+					cache.take_if(|(id, _)| *id != note.session_id);
+					let (_, window) = cache.get_or_insert_with(|| {
+						(note.session_id.clone(), super::compact::Window::load(cwd))
+					});
+					let model = usage
+						.meta
+						.as_ref()
+						.and_then(|meta| meta.get("_claude/model"))
+						.and_then(Value::as_str);
+					usage.size = window.size(usage.size, model);
 				}
 				let agy_call =
 					if self.launch.agent.id == "agy" && self.launch.agent.source == Source::BuiltIn {

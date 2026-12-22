@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### omp & agent chats
+
+- The context meter in Claude Code chats now shows the window Claude Code uses for automatic compaction
+
 ## 1.0.2
 
 ### Breaking Changes

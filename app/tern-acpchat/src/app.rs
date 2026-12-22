@@ -49,6 +49,7 @@ use crate::{
 
 mod agent;
 mod answers;
+mod compact;
 mod commands;
 mod events;
 mod input;
@@ -328,6 +329,8 @@ struct SignIn {
 /// The session: the open one, the one being opened, its modes and legacy
 /// models, and how the sessions picker lists the others.
 struct SessionState {
+	/// Claude Code settings and last model for the session reporting usage.
+	compact:  Option<(acp::SessionId, compact::Window)>,
 	/// The open session.
 	id:       Option<acp::SessionId>,
 	/// Local Antigravity work belongs to one parent, even during session/load.
@@ -494,6 +497,7 @@ impl App {
 			agent: Agent::default(),
 			sign_in: SignIn::default(),
 			session: SessionState {
+				compact:  None,
 				id:       None,
 				observer: None,
 				opening:  None,
