@@ -46,6 +46,8 @@ use tern_plugins::{
 };
 use web_time::Instant;
 
+#[cfg(desktop)]
+use super::attach::Dial;
 #[cfg(native)]
 use super::{DEFAULT_SPACE, Toast};
 use super::{Park, PathBuf, Session, Space};
@@ -365,6 +367,17 @@ pub struct Host {
 	/// The hosts its machine saved and shares, as its daemon last said
 	/// them (remote hosts; [`Session::shared_hosts`]).
 	pub(super) shared: Vec<SharedHost>,
+}
+
+/// How a window reaches a remote host another window shows
+/// ([`Session::route_to`]).
+#[cfg(native)]
+#[derive(Clone, Debug)]
+pub struct Route {
+	/// Where it is.
+	pub(super) spec: HostSpec,
+	/// The display name the user gave it.
+	pub(super) name: Option<String>,
 }
 
 /// What closing the window for good does to the programs of each host it
@@ -1663,6 +1676,64 @@ impl Session {
 		let id = self.register_host(parse(address)?, None, Some(Show::Saved))?;
 		self.attach_host(id, client, welcome);
 		self.name_by_identity(id);
+		Ok(id)
+	}
+
+	/// How another window reaches host `id` ([`Self::attach_route`]); `None`
+	/// for this machine.
+	#[cfg(native)]
+	pub fn route_to(&self, id: HostId) -> Option<Route> {
+		let host = self.host(id)?;
+		let spec = host.spec.clone()?;
+		Some(Route { spec, name: host.named.then(|| host.name.clone()) })
+	}
+
+	/// Connects to the host of `route` once more, for a window about to
+	/// open: as a window of its own there, of key `window` unless the host
+	/// keeps sessions under it (the welcome names the key). Nothing in this
+	/// window changes.
+	///
+	/// # Errors
+	/// When the connecting thread cannot start.
+	#[cfg(desktop)]
+	pub(crate) fn dial_route(
+		&self,
+		route: &Route,
+		window: String,
+	) -> std::io::Result<Dial<(), ConnectError>> {
+		let spec = route.spec.clone();
+		let options = remote::Options { window, fresh: true, ..remote::Options::default() };
+		Dial::start(self.waker(), move || {
+			let _span = tracing::debug_span!("remote_window_handshake").entered();
+			remote::connect_with(&spec, &options).map(|(client, welcome)| (client, welcome, ()))
+		})
+	}
+
+	/// Adds the host of `route` over `client`, connected for this window
+	/// ([`Self::dial_route`]), and shows its sessions; returns its id. A key
+	/// given there other than this window's own is remembered as its pick, so
+	/// a relaunch finds its sessions again.
+	///
+	/// # Errors
+	/// When every host slot is taken.
+	#[cfg(desktop)]
+	pub(crate) fn attach_route(
+		&mut self,
+		route: Route,
+		client: Client,
+		welcome: Welcome,
+	) -> Result<HostId, String> {
+		let Route { spec, name } = route;
+		let given = welcome.window.clone();
+		let id = self.register_host(spec.clone(), name, Some(Show::Saved))?;
+		self.attach_host(id, client, welcome);
+		self.name_by_identity(id);
+		let picked = given.filter(|key| *key != self.window_key);
+		if !self.ephemeral
+			&& let Err(error) = remote::set_picked_window(&spec, &self.window_key, picked.as_deref())
+		{
+			tracing::warn!(host = id, error = %error, "cannot remember the host's window");
+		}
 		Ok(id)
 	}
 

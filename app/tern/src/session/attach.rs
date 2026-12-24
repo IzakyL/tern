@@ -440,7 +440,7 @@ enum Delivery<R> {
 
 #[cfg(native)]
 impl<T: Send + 'static, E: Send + 'static> Dial<T, E> {
-	fn start(
+	pub(super) fn start(
 		wake: Wake,
 		dial: impl FnOnce() -> DialResult<T, E> + Send + 'static,
 	) -> std::io::Result<Self> {

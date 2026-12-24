@@ -1,10 +1,12 @@
 //! Handing program panes from one of this process's windows to another
 //! ([`Handoff`]): the quick terminal keeping its shell as a tab of the main
 //! window, a pane or a whole tab moved to another window (Move pane to
-//! window…, Move tab to window…).
+//! window…, Move tab to window…, a tab dragged out).
 //!
-//! The programs never stop: they run in this machine's daemon, which both
-//! windows attach to under window keys of their own. The giving window
+//! The programs never stop: they run in one host's daemon (this machine's
+//! or a remote one's), which both windows attach to under window keys of
+//! their own. A window numbers its hosts itself, so the panes go in the
+//! daemon's ids and take the taking window's as they arrive. The giving window
 //! takes the panes out of its structure ([`Session::release_pane`],
 //! [`Session::release_tab`]) and forgets their mirrors without ending them;
 //! the taking window puts them in a new tab ([`Session::adopt_pane`]),
@@ -30,6 +32,11 @@ use crate::{
 /// programs run on in the daemon, out of every window.
 #[must_use = "panes released and never adopted run on out of every window"]
 pub struct Handoff {
+	/// The address of the remote host whose daemon runs them
+	/// ([`Host::address`]); empty: this machine.
+	///
+	/// [`Host::address`]: hosts::Host::address
+	host:  String,
 	/// The panes, their terminals dropped.
 	panes: Vec<Pane>,
 	/// The tab they made up, when a whole tab moves; `None`: one pane,
@@ -58,22 +65,39 @@ struct Shape {
 	pips:   Vec<Pip>,
 }
 
+impl Handoff {
+	/// Renames its panes, tab and splits through `f`.
+	fn map_ids(&mut self, f: impl Fn(u64) -> u64 + Copy) {
+		for pane in &mut self.panes {
+			pane.id = f(pane.id);
+		}
+		if let Some(Shape { id, root, focus, pips, .. }) = &mut self.tab {
+			*id = f(*id);
+			*focus = f(*focus);
+			root.map_ids(f);
+			for pip in pips {
+				pip.map_ids(f);
+			}
+		}
+	}
+}
+
 impl Session {
 	/// Whether pane `pane` (tagged id) can move to another window of this
-	/// process ([`Session::release_pane`]): a program this machine's daemon
-	/// runs, alive, not a tmux client Tern follows (its mirrors stay with
-	/// this window's key), and the daemon lists a pane to the window it
-	/// moves to ([`crate::daemon::client::Client::hands_off`]).
+	/// process ([`Session::release_pane`]): a program its host's daemon,
+	/// connected now, runs, alive, not a tmux client Tern follows (its mirrors
+	/// stay with this window's key), and the daemon lists a pane to the window
+	/// it moves to ([`crate::daemon::client::Client::hands_off`]).
 	pub fn can_hand_off(&self, pane: u64) -> bool {
 		let Some(p) = self.pane(pane) else {
 			return false;
 		};
-		hosts::host_of(pane) == hosts::LOCAL
-			&& p.body.is_program()
+		p.body.is_program()
 			&& p.alive()
 			&& p.tmux.is_none()
 			&& self
-				.host(hosts::LOCAL)
+				.host(hosts::host_of(pane))
+				.filter(|h| h.is_local() || h.link.state == hosts::HostState::Connected)
 				.and_then(|h| h.link.client.as_ref())
 				.is_some_and(crate::daemon::client::Client::hands_off)
 	}
@@ -101,10 +125,10 @@ impl Session {
 	/// only block the tab goes; if that leaves the window without a tab, a
 	/// fresh shell tab takes its place (the window never closes for it).
 	/// `None`, changing nothing, for a pane that can't move
-	/// ([`Session::can_hand_off`]): an unknown id, another host's pane, a
-	/// block that runs no program here (file, browser, git, … blocks), a
-	/// program that exited or could not start, a window without a daemon
-	/// that hands panes off.
+	/// ([`Session::can_hand_off`]): an unknown id, a block that runs no
+	/// program (file, browser, git, … blocks), a program that exited or
+	/// could not start, a host without a connected daemon that hands panes
+	/// off.
 	///
 	/// The view calls it to move a pane to another window of this process
 	/// (the quick terminal's ⌘⏎ keeping its shell in the main window, Move
@@ -142,7 +166,7 @@ impl Session {
 		}
 		let moving = self.let_go_pane(pane)?;
 		self.released();
-		Some(Handoff { panes: vec![moving], tab: None })
+		Some(self.handoff(hosts::host_of(pane), vec![moving], None))
 	}
 
 	/// Takes tab `tab` (id) out of this window whole, without ending its
@@ -169,7 +193,15 @@ impl Session {
 			.filter_map(|pane| self.let_go_pane(pane))
 			.collect();
 		self.released();
-		Some(Handoff { panes, tab: Some(shape) })
+		Some(self.handoff(hosts::host_of(tab), panes, Some(shape)))
+	}
+
+	/// `panes` of host `host` on their way out, in its daemon's ids.
+	fn handoff(&self, host: hosts::HostId, panes: Vec<Pane>, tab: Option<Shape>) -> Handoff {
+		let address = self.host(host).map_or("", hosts::Host::address).to_owned();
+		let mut handoff = Handoff { host: address, panes, tab };
+		handoff.map_ids(hosts::native);
+		handoff
 	}
 
 	/// Pane `pane`, already out of every tab, leaves this window for
@@ -220,12 +252,27 @@ impl Session {
 	/// here: their programs run in the daemon) until the daemon lists them
 	/// to this window, which then syncs their screens and scrollback
 	/// ([`Session::poll`] puts them on them). A current session on another
-	/// host gives way to this machine's first session (a new one when there
-	/// is none): the programs run here. A window without this machine's
-	/// daemon cannot show them: the programs run on out of every window,
-	/// and the miss is logged.
+	/// host than theirs gives way to the first session on theirs (a new one
+	/// when there is none): the programs run there. A window without their
+	/// host's daemon cannot show them: the programs run on out of every
+	/// window, and the miss is logged.
 	pub fn adopt_pane(&mut self, handoff: Handoff) {
-		let Handoff { panes, tab } = handoff;
+		let host = self
+			.hosts
+			.iter()
+			.find(|h| h.address() == handoff.host)
+			.map(|h| h.id);
+		let Some((host, daemon)) = host.and_then(|id| Some((id, self.host(id)?.link.client()?)))
+		else {
+			tracing::warn!(
+				panes = handoff.panes.len(),
+				"no daemon here to show the panes handed over: they run on unseen"
+			);
+			return;
+		};
+		let mut handoff = handoff;
+		handoff.map_ids(|id| hosts::tagged(host, id));
+		let Handoff { panes, tab, .. } = handoff;
 		if tab.is_none()
 			&& let [pane] = panes.as_slice()
 			&& self.pane(pane.id).is_some()
@@ -233,22 +280,15 @@ impl Session {
 			self.focus(pane.id);
 			return;
 		}
-		let Some(daemon) = self.host(hosts::LOCAL).and_then(|h| h.link.client.as_ref()) else {
-			tracing::warn!(
-				panes = panes.len(),
-				"no daemon here to show the panes handed over: they run on unseen"
-			);
-			return;
-		};
 		// Mirrors left from an earlier stay here start over.
 		for pane in &panes {
 			daemon.forget(hosts::native(pane.id));
 		}
-		let space = if hosts::host_of(self.space) == hosts::LOCAL {
+		let space = if hosts::host_of(self.space) == host {
 			self.space
 		} else {
-			let first = self.host_spaces(hosts::LOCAL).first().map(|s| s.id);
-			first.unwrap_or_else(|| self.new_space_on(hosts::LOCAL, None))
+			let first = self.host_spaces(host).first().map(|s| s.id);
+			first.unwrap_or_else(|| self.new_space_on(host, None))
 		};
 		let Some(first) = panes.first().map(|p| p.id) else {
 			return;
@@ -261,7 +301,7 @@ impl Session {
 				Tab { pips, name, color, limits, root, focus, zoomed, ..Tab::alone(id, space, focus) }
 			},
 			None => Tab {
-				id: self.id_on(hosts::LOCAL),
+				id: self.id_on(host),
 				space,
 				name: None,
 				color: None,
