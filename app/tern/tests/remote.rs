@@ -1107,7 +1107,7 @@ fn a_remote_tab_runs_on_in_another_window_with_its_own_connection() {
 	let tab = from.session.tabs[at].id;
 	assert!(from.session.can_hand_off_tab(tab), "a connected host's tab can leave");
 	let handoff = from.session.release_tab(tab).expect("it leaves");
-	to.session.adopt_pane(handoff);
+	assert!(to.session.adopt_pane(handoff).is_none(), "it takes it");
 	let moved = to.session.focus_id().expect("the tab shows");
 	assert_eq!((host_of(moved), hosts::native(moved)), (there, hosts::native(pane)));
 	wait_pane(&mut to.session, moved, "its screen", |t| t.contains("before-still-here"));

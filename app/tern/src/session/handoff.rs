@@ -18,6 +18,7 @@
 
 use super::{Pane, Session, Tab, TabColor, hosts, pip};
 use crate::{
+	daemon::client::Client,
 	layout::{Node, Pip},
 	limits::Limits,
 };
@@ -44,6 +45,20 @@ pub struct Handoff {
 	tab:   Option<Shape>,
 }
 
+/// Why a pane or tab can't move to another window
+/// ([`Session::pane_stays`], [`Session::tab_stays`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stays {
+	/// It is, or holds, something other than a running program of its own:
+	/// another kind of block, one that ended, a tmux client Tern follows, a
+	/// block over another.
+	Kind,
+	/// This host's daemon isn't connected now.
+	Unreachable(hosts::HostId),
+	/// This host's daemon predates handing panes over.
+	Outdated(hosts::HostId),
+}
+
 /// A tab moving whole ([`Session::release_tab`]): what it keeps besides
 /// its panes.
 struct Shape {
@@ -66,6 +81,11 @@ struct Shape {
 }
 
 impl Handoff {
+	/// Whether this machine's daemon runs its panes.
+	pub const fn is_local(&self) -> bool {
+		self.host.is_empty()
+	}
+
 	/// Renames its panes, tab and splits through `f`.
 	fn map_ids(&mut self, f: impl Fn(u64) -> u64 + Copy) {
 		for pane in &mut self.panes {
@@ -89,17 +109,24 @@ impl Session {
 	/// stay with this window's key), and the daemon lists a pane to the window
 	/// it moves to ([`crate::daemon::client::Client::hands_off`]).
 	pub fn can_hand_off(&self, pane: u64) -> bool {
-		let Some(p) = self.pane(pane) else {
-			return false;
-		};
-		p.body.is_program()
-			&& p.alive()
-			&& p.tmux.is_none()
-			&& self
-				.host(hosts::host_of(pane))
-				.filter(|h| h.is_local() || h.link.state == hosts::HostState::Connected)
-				.and_then(|h| h.link.client.as_ref())
-				.is_some_and(crate::daemon::client::Client::hands_off)
+		self.pane_stays(pane).is_none()
+	}
+
+	/// Why pane `pane` can't move ([`Session::can_hand_off`]); `None`: it
+	/// can.
+	pub fn pane_stays(&self, pane: u64) -> Option<Stays> {
+		if !self
+			.pane(pane)
+			.is_some_and(|p| p.body.is_program() && p.alive() && p.tmux.is_none())
+		{
+			return Some(Stays::Kind);
+		}
+		let host = hosts::host_of(pane);
+		match self.host(host).and_then(live) {
+			None => Some(Stays::Unreachable(host)),
+			Some(client) if !client.hands_off() => Some(Stays::Outdated(host)),
+			Some(_) => None,
+		}
 	}
 
 	/// Whether tab `tab` (id) can move whole to another window of this
@@ -107,17 +134,33 @@ impl Session {
 	/// ([`Session::can_hand_off`]), and no block lies over it (a glimpse, a
 	/// block opened over one of its panes).
 	pub fn can_hand_off_tab(&self, tab: u64) -> bool {
+		self.tab_stays(tab).is_none()
+	}
+
+	/// Why tab `tab` can't move ([`Session::can_hand_off_tab`]); `None`: it
+	/// can. What it holds comes before the state of its host: connecting
+	/// that again wouldn't let it move.
+	pub fn tab_stays(&self, tab: u64) -> Option<Stays> {
 		let Some(t) = self.tab_by_id(tab) else {
-			return false;
+			return Some(Stays::Kind);
 		};
 		let blocks = t.blocks();
-		t.glimpse.is_none()
-			&& blocks.iter().all(|&id| self.can_hand_off(id))
-			&& !self
-				.nav
-				.covers
-				.iter()
-				.any(|(block, under)| blocks.contains(block) || blocks.contains(under))
+		let covered = self
+			.nav
+			.covers
+			.iter()
+			.any(|(block, under)| blocks.contains(block) || blocks.contains(under));
+		if t.glimpse.is_some() || covered {
+			return Some(Stays::Kind);
+		}
+		let mut stays = None;
+		for why in blocks.iter().filter_map(|&id| self.pane_stays(id)) {
+			if why == Stays::Kind {
+				return Some(why);
+			}
+			stays = Some(why);
+		}
+		stays
 	}
 
 	/// Takes pane `pane` (tagged id) out of this window without ending its
@@ -253,22 +296,13 @@ impl Session {
 	/// to this window, which then syncs their screens and scrollback
 	/// ([`Session::poll`] puts them on them). A current session on another
 	/// host than theirs gives way to the first session on theirs (a new one
-	/// when there is none): the programs run there. A window without their
-	/// host's daemon cannot show them: the programs run on out of every
-	/// window, and the miss is logged.
-	pub fn adopt_pane(&mut self, handoff: Handoff) {
-		let host = self
-			.hosts
-			.iter()
-			.find(|h| h.address() == handoff.host)
-			.map(|h| h.id);
-		let Some((host, daemon)) = host.and_then(|id| Some((id, self.host(id)?.link.client()?)))
-		else {
-			tracing::warn!(
-				panes = handoff.panes.len(),
-				"no daemon here to show the panes handed over: they run on unseen"
-			);
-			return;
+	/// when there is none): the programs run there. A window not connected
+	/// to their host's daemon now cannot show them ([`Session::can_adopt`])
+	/// and gives `handoff` back, for another that can.
+	#[must_use = "panes given back run on out of every window until one adopts them"]
+	pub fn adopt_pane(&mut self, handoff: Handoff) -> Option<Handoff> {
+		let Some((host, daemon)) = self.adopter(&handoff) else {
+			return Some(handoff);
 		};
 		let mut handoff = handoff;
 		handoff.map_ids(|id| hosts::tagged(host, id));
@@ -278,7 +312,7 @@ impl Session {
 			&& self.pane(pane.id).is_some()
 		{
 			self.focus(pane.id);
-			return;
+			return None;
 		}
 		// Mirrors left from an earlier stay here start over.
 		for pane in &panes {
@@ -291,7 +325,7 @@ impl Session {
 			first.unwrap_or_else(|| self.new_space_on(host, None))
 		};
 		let Some(first) = panes.first().map(|p| p.id) else {
-			return;
+			return None;
 		};
 		for pane in panes {
 			self.push_pane(pane);
@@ -323,7 +357,31 @@ impl Session {
 		self.tabs.push(tab);
 		self.focus(focus);
 		self.publish();
+		None
 	}
+
+	/// Whether this window can show `handoff`'s panes now
+	/// ([`Session::adopt_pane`]): it is connected to the daemon running them.
+	pub fn can_adopt(&self, handoff: &Handoff) -> bool {
+		self.adopter(handoff).is_some()
+	}
+
+	/// The host `handoff`'s panes run on, as this window numbers it, and its
+	/// daemon, connected now.
+	fn adopter(&self, handoff: &Handoff) -> Option<(hosts::HostId, &Client)> {
+		let host = self.hosts.iter().find(|h| h.address() == handoff.host)?;
+		Some((host.id, live(host)?))
+	}
+}
+
+/// `host`'s daemon while it is connected: not a remote one whose link
+/// stalled or dropped, which its client outlives.
+fn live(host: &hosts::Host) -> Option<&Client> {
+	host
+		.link
+		.client
+		.as_ref()
+		.filter(|_| host.is_local() || host.link.state == hosts::HostState::Connected)
 }
 
 #[cfg(all(test, desktop))]
@@ -337,7 +395,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		daemon::{
-			client::{self, Client, Welcome},
+			client::{self, Welcome},
 			identity::Identity,
 			wire::{HANDOFF_LEVEL, Reply, Request},
 		},
@@ -427,7 +485,7 @@ mod tests {
 		assert!(!published(&quick_sent).contains(&native));
 		quick.poll();
 
-		main.adopt_pane(handoff);
+		assert!(main.adopt_pane(handoff).is_none(), "it takes it");
 		assert_eq!(main.focus_id(), Some(kept));
 		assert_eq!(main.tab().map(|t| &t.root), Some(&Node::Leaf(kept)));
 		assert_eq!(main.tabs.len(), 2, "a tab of its own");
@@ -467,5 +525,38 @@ mod tests {
 		assert!(main.pane(kept).is_some_and(|p| p.term.is_some()), "it shows its screen");
 		assert!(!touched(&quick_sent, native), "never ended where it was");
 		assert!(!touched(&main_sent, native), "never started where it went");
+	}
+
+	/// A pane that can't move says why: its host out of reach is no fault
+	/// of the pane's, but a program that ended comes first.
+	#[test]
+	fn a_pane_that_stays_says_why() {
+		let (mut s, ..) = window("2", 1 << 20);
+		let (client, welcome) = {
+			let (client, _) = client::recording(HANDOFF_LEVEL, None);
+			(client, Welcome {
+				ids:      2 << 20,
+				layout:   None,
+				identity: Identity::local(),
+				conn:     1,
+				build:    None,
+				version:  HANDOFF_LEVEL,
+				plugins:  None,
+				window:   Some(String::from("2")),
+			})
+		};
+		let host = s.attach_client("box", client, welcome).expect("a host");
+		let (pane, tab) = (s.focus_id().expect("its shell"), s.tab().expect("its tab").id);
+		assert_eq!(hosts::host_of(pane), host);
+		assert_eq!((s.pane_stays(pane), s.tab_stays(tab)), (None, None));
+		s.host_mut(host).expect("the host").link.state = hosts::HostState::Stalled;
+		assert_eq!(s.pane_stays(pane), Some(Stays::Unreachable(host)));
+		assert_eq!(s.tab_stays(tab), Some(Stays::Unreachable(host)));
+		let (old, _) = client::recording(HANDOFF_LEVEL - 1, None);
+		let link = &mut s.host_mut(host).expect("the host").link;
+		link.attach(old, Identity::local());
+		assert_eq!(s.tab_stays(tab), Some(Stays::Outdated(host)));
+		s.pane_mut(pane).expect("its shell").exited = Some(0);
+		assert_eq!(s.tab_stays(tab), Some(Stays::Kind));
 	}
 }

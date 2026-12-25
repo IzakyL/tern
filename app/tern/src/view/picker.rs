@@ -897,7 +897,7 @@ fn take_offer(app: &mut Tern) {
 		|| app.session.current_host() != host
 		|| is_open(app)
 		|| super::palette::is_open(app)
-		|| !runs_elsewhere(&summary, &app.session.host_window(host))
+		|| !runs_elsewhere(&summary, app.session.host_window(host))
 	{
 		return;
 	}
