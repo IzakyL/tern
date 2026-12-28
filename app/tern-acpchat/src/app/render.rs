@@ -5,7 +5,7 @@ use tern_sdk::{View, ui};
 
 use super::{App, DIALOG_ID, INPUT_ID, Ui};
 use crate::{
-	config::{choices, current_name, select_of},
+	config::{choices, current, current_name, select_of},
 	transcript::now_ms,
 	view::{Context, dock},
 };
@@ -37,6 +37,12 @@ impl App {
 		}
 	}
 
+	/// The session's thought level, when the agent has one.
+	pub(super) fn active_effort(&self) -> Option<&acp::SessionConfigSelectOption> {
+		select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::ThoughtLevel)
+			.and_then(|(_, s)| current(s))
+	}
+
 	/// Uploads what the open subagent looked at. The loop comes back for the
 	/// rest, taking keys and the agent's events in between.
 	fn show_pictures(&mut self, ui: &mut Ui) {
@@ -46,7 +52,6 @@ impl App {
 				.show_pictures(call, &mut |bytes, mime| ui.blob(bytes, mime))
 		{
 			self.screen.dirty = true;
-			self.wake().wake();
 		}
 	}
 
@@ -110,8 +115,7 @@ impl App {
 		});
 		let config = &self.transcript.session.config;
 		let model = self.active_model().unwrap_or(&self.launch.agent.name);
-		let effort = select_of(config, &acp::SessionConfigOptionCategory::ThoughtLevel)
-			.and_then(|(_, s)| current_name(s));
+		let effort = self.active_effort();
 		let mode = match self
 			.session
 			.modes
@@ -173,7 +177,7 @@ impl App {
 				effort,
 				mode,
 				context: usage.map(|u| (u.used, u.size)),
-				cost: usage.and_then(|u| u.cost.as_ref()),
+				cost: self.transcript.session.cost.as_ref(),
 				ghost: &ghost,
 				folded: child.is_none() && self.overlays.folded(),
 			},

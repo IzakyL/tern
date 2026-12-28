@@ -6,7 +6,8 @@
 //! replacement too, the empty key's among them when the windows that
 //! restarted showed other keys; `tern reopen KEY` and the tray's Reopen
 //! Window open one any time), and ⌘Q in any
-//! window has every window run its quit before the app quits. A window opens
+//! window has every window agree ([`quit`]), then run its quit before the
+//! app quits. A window opens
 //! only once this machine's daemon took it: a daemon from before windows of
 //! their own hangs up on its hello, and a toast offers to restart it.
 //!
@@ -51,7 +52,8 @@
 //!
 //! The quick terminal counts for none of the rules above about the last
 //! window: closing the last other window quits the app, closing the quick
-//! window with it and keeping its sessions. A program pane it hands over
+//! window with it once it agrees too and keeping its sessions. A program
+//! pane it hands over
 //! ([`hand_over`]) opens as a tab in the main window focused last.
 //!
 //! [`Settings::global_hotkey`]: crate::settings::Settings::global_hotkey
@@ -88,6 +90,7 @@ use crate::{
 
 #[cfg(any(target_os = "macos", windows))]
 mod lease;
+pub mod quit;
 
 /// The control protocol's `target` name of the windows after the first
 /// (`main`): it reaches the earliest of them still open.
@@ -115,7 +118,12 @@ struct Registry {
 	open_keys:  BTreeMap<u64, String>,
 	/// The last slot given.
 	next:       u64,
-	/// A quit under way.
+	/// A quit whose windows are still being asked ([`quit`]).
+	review:     Option<quit::Review>,
+	/// The system asked to quit and has not heard that Tern stays.
+	waits:      bool,
+	/// A quit under way: every window agreed, or it asks nobody (an
+	/// update's restart).
 	quitting:   Option<Quitting>,
 	/// The settings every window follows, as the window that last changed
 	/// one has them ([`sync_global`]).
@@ -200,11 +208,9 @@ struct Hotkeys {
 #[derive(Default)]
 struct Quick {
 	/// Its window.
-	window:  QuickWindow,
+	window: QuickWindow,
 	/// A press of its hotkey (or `tern quick`) it has yet to act on.
-	asked:   bool,
-	/// The last other window closed: it closes too, keeping its sessions.
-	closing: bool,
+	asked:  bool,
 }
 
 /// The quick terminal's window.
@@ -269,6 +275,8 @@ pub struct Window {
 	quick:    bool,
 	/// Its entry among the open windows, once it can be woken.
 	slot:     Option<Slot>,
+	/// Quitting despite the busy programs was confirmed here ([`quit`]).
+	certain:  bool,
 	/// The process-wide settings as this window last saw them.
 	seen:     Common,
 	/// The process's window saves of settings as this window last counted
@@ -387,7 +395,6 @@ impl Drop for Slot {
 				}
 				if r.quick.window == QuickWindow::Open(id) {
 					r.quick.window = QuickWindow::Closed;
-					r.quick.closing = false;
 				}
 				let mut takeover: Vec<stencil_thread::Wake> = Vec::new();
 				#[cfg(any(target_os = "macos", test))]
@@ -403,6 +410,18 @@ impl Drop for Slot {
 				// The window after it takes the global hotkeys over.
 				if held && r.hotkeys != Hotkeys::default() {
 					takeover.extend(r.holder().and_then(|slot| r.wake_of(slot)));
+				}
+				// A quit it was asking about is dropped; a window left tells the
+				// system.
+				if r
+					.review
+					.as_mut()
+					.is_some_and(|review| !review.goes_on_without(id))
+				{
+					r.review = None;
+				}
+				if r.waits && r.review.is_none() {
+					takeover.extend(r.open.first().map(|(_, wake)| wake.clone()));
 				}
 				// Panes on their way to it open in another window: a remote
 				// host's in one connected to that host.
@@ -937,17 +956,6 @@ pub fn take_quick_asked(app: &Tern) -> bool {
 	})
 }
 
-/// Whether window `app`, the quick terminal, closes because the last other
-/// window closed ([`close`]): it keeps its sessions.
-pub fn take_quick_closing(app: &Tern) -> bool {
-	let Some(id) = slot_of(app) else {
-		return false;
-	};
-	REGISTRY.with_borrow_mut(|r| {
-		r.quick.window == QuickWindow::Open(id) && std::mem::take(&mut r.quick.closing)
-	})
-}
-
 /// Whether another window than the quick terminal is open to take a pane
 /// it hands over ([`hand_over`]).
 pub fn has_main() -> bool {
@@ -1390,7 +1398,8 @@ pub fn close_ends_sessions(app: &Tern) -> bool {
 /// ([`Session::close_window`]: its sessions end and no launch reopens it)
 /// when [`close_ends_sessions`], else keeping them (`leave_daemon`). The
 /// last open window quits the app with it, so it also installs a
-/// downloaded build.
+/// downloaded build; with the quick terminal open it quits through
+/// [`quit::instead_of_closing`] instead.
 ///
 /// [`Session::close_window`]: crate::session::Session::close_window
 pub fn close(app: &mut Tern) {
@@ -1409,18 +1418,6 @@ pub fn close(app: &mut Tern) {
 	#[cfg(desktop)]
 	if !last {
 		leave_pending(app);
-	}
-	// The quick terminal goes with the last other window, keeping its
-	// sessions: its window would keep the app running.
-	if last && !app.is_quick() {
-		let wake = REGISTRY.with_borrow_mut(|r| {
-			let slot = r.quick_slot()?;
-			r.quick.closing = true;
-			r.wake_of(slot)
-		});
-		if let Some(wake) = wake {
-			wake.wake();
-		}
 	}
 }
 
@@ -1481,6 +1478,12 @@ fn take_back(app: &mut Tern) {
 		app.windows.new = false;
 		carried.append(&mut app.windows.carried);
 	}
+	// Nor does a window still starting get to show its own as Tern quits.
+	REGISTRY.with_borrow_mut(|r| {
+		if r.quitting.is_some() {
+			carried.extend(r.arriving.drain(..).map(|(_, handoff)| handoff));
+		}
+	});
 	for handoff in carried {
 		bring_back(app, handoff);
 	}
@@ -1944,7 +1947,14 @@ fn show(
 			r.keys.insert(given.clone());
 		});
 	}
-	session.join_daemon(client, welcome);
+	let restore = match &action {
+		Open::Restore => crate::session::hosts::RestoreIntent::Restore,
+		Open::Quick => crate::session::hosts::RestoreIntent::Quick,
+		Open::New { .. } | Open::Move { .. } => crate::session::hosts::RestoreIntent::Fresh,
+		#[cfg(target_os = "linux")]
+		Open::Launch(_) => crate::session::hosts::RestoreIntent::Fresh,
+	};
+	session.join_daemon(client, welcome, restore);
 	if let Open::Move { dir, reached } = action {
 		let carried = join_moved(owner, &mut session, *reached);
 		action = Open::New { dir, carried: carried.into_iter().collect() };
@@ -2001,9 +2011,10 @@ fn join_moved(
 	handoff
 }
 
-/// What window `app` does about quitting now; `asked`: ⌘Q (or a restart)
-/// asked here, which begins it: every other window is woken to run its
-/// quit, and this one runs its own last.
+/// What window `app` does about quitting now; `asked`: the last window
+/// agreed here ([`quit`]) or a restart was asked for here, which begins it:
+/// every other window is woken to run its quit, and the one that was asked
+/// to quit runs its own last.
 pub fn quitting(app: &Tern, asked: bool) -> Quit {
 	let Some(id) = app.windows.slot.as_ref().map(|slot| slot.0) else {
 		// A window that can't be woken is on its own.
@@ -2012,10 +2023,24 @@ pub fn quitting(app: &Tern, asked: bool) -> Quit {
 	let (quit, wakes) = REGISTRY.with_borrow_mut(|r| {
 		let mut wakes: Vec<stencil_thread::Wake> = Vec::new();
 		if asked && r.quitting.is_none() {
-			let others = r.open.iter().filter(|(slot, _)| *slot != id);
-			wakes.extend(others.clone().map(|(_, wake)| wake.clone()));
-			let due = others.map(|(slot, _)| *slot).collect();
-			r.quitting = Some(Quitting { asker: Some(id), due, finished: false });
+			let asker = r
+				.review
+				.take()
+				.and_then(|review| review.last())
+				.unwrap_or(id);
+			wakes.extend(
+				r.open
+					.iter()
+					.filter(|(slot, _)| *slot != id)
+					.map(|(_, wake)| wake.clone()),
+			);
+			let due = r
+				.open
+				.iter()
+				.map(|(slot, _)| *slot)
+				.filter(|&slot| slot != asker)
+				.collect();
+			r.quitting = Some(Quitting { asker: Some(asker), due, finished: false });
 		}
 		let Registry { open, quitting, .. } = r;
 		let Some(q) = quitting else {
@@ -2160,7 +2185,7 @@ mod tests {
 		session.set_wake(stencil_thread::Wake::Noop);
 		session.set_window_key(key.to_owned());
 		let (client, welcome) = attached(socket, key);
-		session.join_daemon(client, welcome);
+		session.join_daemon(client, welcome, crate::session::hosts::RestoreIntent::Fresh);
 		Tern::new(session)
 	}
 
